@@ -148,10 +148,23 @@ QList<QAction*> BilSequenceActionManager::factorizeItemContextActions(QObject* p
         exportImageGeometry(bilSeq);
     });
 
+    QAction* exportPrerectified = new QAction(tr("Export pre-rectified"), parent);
+
+    QMenu* exportPrerectifiedMenu = new QMenu();
+    exportPrerectified->setMenu(exportPrerectifiedMenu);
+
     QAction* analyzeHVShift = new QAction(tr("Analyze shifts"), parent);
     connect(analyzeHVShift, &QAction::triggered, [bilSeq] () {
         estimateBilShiftHorizontalAndVertical(bilSeq);
     });
+
+    QAction* exportRectifiedFromCache = new QAction(tr("From cache"), parent);
+    connect(exportRectifiedFromCache, &QAction::triggered, [bilSeq] () {
+        exportBilShiftFromCache(bilSeq);
+    });
+
+    exportPrerectifiedMenu->addAction(analyzeHVShift);
+    exportPrerectifiedMenu->addAction(exportRectifiedFromCache);
 
     QAction* viewHVShift = new QAction(tr("View pre-rectified bil sequence"), parent);
 
@@ -232,7 +245,7 @@ QList<QAction*> BilSequenceActionManager::factorizeItemContextActions(QObject* p
                          compute_orthophoto,
                          exportIgm,
                          compute_corrMat,
-                         analyzeHVShift,
+                         exportPrerectified,
                          viewHVShift,
                          autoDetectCorners,
                          estimateTime,

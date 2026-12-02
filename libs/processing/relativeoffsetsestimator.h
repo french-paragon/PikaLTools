@@ -2685,7 +2685,7 @@ Multidim::Array<T,3> computeVerticallyReorderedImage(Multidim::Array<T,3,constNe
 
     Multidim::Array<T,3> out(out_shape);
 
-#pragma omp parallel for
+    #pragma omp parallel for
     for (int i = 0; i < nLines; i++) {
 
         int idx = reorderedIdxs[i];
@@ -2707,6 +2707,53 @@ Multidim::Array<T,3> computeVerticallyReorderedImage(Multidim::Array<T,3,constNe
                 out.atUnchecked(outCoords) = image.valueUnchecked(inCoords);
 
             }
+        }
+
+    }
+
+    return out;
+}
+
+template<typename T, Multidim::ArrayDataAccessConstness constNess>
+Multidim::Array<T,2> computeVerticallyReorderedImage(Multidim::Array<T,2,constNess> const& image,
+                                                      std::vector<int> const& reorderedIdxs,
+                                                      int linesAxis = 0,
+                                                      int samplesAxis = 1,
+                                                      int bandsAxis = 2)
+{
+
+    if (image.empty()) {
+        return image;
+    }
+
+    auto shape = image.shape();
+
+    int nLines = shape[linesAxis];
+    int nSamples = shape[samplesAxis];
+
+    std::array<int,2> out_shape;
+
+    out_shape[linesAxis] = nLines;
+    out_shape[samplesAxis] = nSamples;
+
+    Multidim::Array<T,2> out(out_shape);
+
+    #pragma omp parallel for
+    for (int i = 0; i < nLines; i++) {
+
+        int idx = reorderedIdxs[i];
+
+        for (int j = 0; j < nSamples; j++) {
+
+            std::array<int,2> outCoords;
+            outCoords[linesAxis] = i;
+            outCoords[samplesAxis] = j;
+
+            std::array<int,2> inCoords;
+            inCoords[linesAxis] = idx;
+            inCoords[samplesAxis] = j;
+
+            out.atUnchecked(outCoords) = image.valueUnchecked(inCoords);
         }
 
     }
@@ -2910,12 +2957,13 @@ Multidim::Array<T,3> computeHorizontallyRectifiedVerticallyReorderedImage(Multid
     return out;
 }
 
-template<typename T>
+template<bool shiftsAreAccumulated = false, typename T>
 Multidim::Array<bool,2> computeHorizontallyRectifiedImageMask(Multidim::Array<T,3> const& image,
-                                                        std::vector<float> const& shifts,
-                                                        int linesAxis = 0,
-                                                        int samplesAxis = 1,
-                                                        int bandsAxis = 2)
+                                                               std::vector<float> const& shifts,
+                                                               int shrinkRadiusPx = 0,
+                                                               int linesAxis = 0,
+                                                               int samplesAxis = 1,
+                                                               int bandsAxis = 2)
 {
 
     int maskLineAxis = linesAxis;
@@ -2936,7 +2984,23 @@ Multidim::Array<bool,2> computeHorizontallyRectifiedImageMask(Multidim::Array<T,
 
     int outWidth = nSamples;
 
-    AccumulatedShiftsInfos<float> accumulated = computeAccumulatedFromRelativeShifts(shifts);
+    AccumulatedShiftsInfos<float> accumulated;
+
+    if (shiftsAreAccumulated) {
+
+        accumulated.accumulatedShifts = shifts;
+        accumulated.minDelta = shifts[0];
+        accumulated.maxDelta = shifts[0];
+
+        for (int i = 1; i < shifts.size(); i++) {
+            accumulated.minDelta = std::min<float>(accumulated.minDelta, shifts[i]);
+            accumulated.maxDelta = std::max<float>(accumulated.maxDelta, shifts[i]);
+        }
+
+    } else {
+
+        accumulated = computeAccumulatedFromRelativeShifts(shifts);
+    }
 
     int delta_w = accumulated.maxDelta - accumulated.minDelta;
 
@@ -2962,7 +3026,7 @@ Multidim::Array<bool,2> computeHorizontallyRectifiedImageMask(Multidim::Array<T,
             outCoords[maskLineAxis] = i;
             outCoords[maskSampleAxis] = j;
 
-            out.atUnchecked(outCoords) = fracCoord >= 0 and fracCoord < nSamples;
+            out.atUnchecked(outCoords) = fracCoord >= shrinkRadiusPx and fracCoord < nSamples-shrinkRadiusPx;
         }
 
     }

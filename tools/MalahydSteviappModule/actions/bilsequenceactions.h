@@ -72,6 +72,7 @@ bool estimateBilShift(BilSequenceAcquisitionData *bilSequence);
 bool estimateBilShiftVertical(BilSequenceAcquisitionData *bilSequence);
 
 bool estimateBilShiftHorizontalAndVertical(BilSequenceAcquisitionData *bilSequence);
+bool exportBilShiftFromCache(BilSequenceAcquisitionData *bilSequence);
 
 bool viewPreRectifiedBill(BilSequenceAcquisitionData *bilSequence, bool fromCached = false);
 

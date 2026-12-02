@@ -2314,6 +2314,7 @@ std::optional<BilRectInfos> collectPreRectInfos(QWidget * parent,
 
 struct BilRectificationDataOutput {
     Multidim::Array<float,3> rectifiedImage;
+    Multidim::Array<bool,2> mask;
     PushBroomRelativeOffsets::AccumulatedShiftsInfos<float> shifts;
     std::vector<int> order;
 };
@@ -2356,7 +2357,8 @@ StereoVisionApp::StatusOptionalReturn<BilRectificationDataOutput> loadRectifiedB
         PushBroomRelativeOffsets::computeAccumulatedFromRelativeShifts(shifts);
 
     Multidim::Array<float, 3> horizontalRectified = PushBroomRelativeOffsets::computeHorizontallyRectifiedImage(normalized, shifts);
-    Multidim::Array<bool, 2> horizontalRectifiedMask = PushBroomRelativeOffsets::computeHorizontallyRectifiedImageMask(normalized, shifts);
+    constexpr int maskShrinkRadius = 5;
+    Multidim::Array<bool, 2> horizontalRectifiedMask = PushBroomRelativeOffsets::computeHorizontallyRectifiedImageMask(normalized, shifts, maskShrinkRadius);
 
     std::vector<int> order = PushBroomRelativeOffsets::estimatePushBroomVerticalReorderBayesian<verbose>(normalized,
                                                                                                          accumulated.accumulatedShifts,
@@ -2364,12 +2366,88 @@ StereoVisionApp::StatusOptionalReturn<BilRectificationDataOutput> loadRectifiedB
                                                                                                          vSearchRadius);
 
     Multidim::Array<float, 3> finalImage = PushBroomRelativeOffsets::computeVerticallyReorderedImage(horizontalRectified, order);
+    Multidim::Array<bool, 2> finalMask = PushBroomRelativeOffsets::computeVerticallyReorderedImage(horizontalRectifiedMask, order);
 
     for (int & l_id : order) {
         l_id += rInfos.start; //ensure lines are properly indexed.
     }
 
-    return BilRectificationDataOutput{finalImage, accumulated, order};
+    return BilRectificationDataOutput{finalImage, finalMask, accumulated, order};
+}
+
+StereoVisionApp::StatusOptionalReturn<BilRectificationDataOutput> loadRectifiedBillSequence(BilSequenceAcquisitionData* bilSequence, QString const& cacheFile) {
+
+    using RType = StereoVisionApp::StatusOptionalReturn<BilRectificationDataOutput>;
+
+    if (cacheFile.isEmpty()) {
+        return RType::error("Empty cache data path");
+    }
+
+    auto cacheInfos = PushBroomRelativeOffsets::RelativeShiftConverter::loadCachedRectificationInfos(cacheFile.toStdString());
+
+    if (!cacheInfos.has_value()) {
+        return RType::error("Invalid cache file used!");;
+    }
+
+    if (bilSequence == nullptr) {
+        return RType::error("Null bill sequence passed!");
+    }
+
+    auto& shiftInfos = cacheInfos.value();
+
+    int start = shiftInfos.verticalLinesMatch[0];
+    int end = shiftInfos.verticalLinesMatch[0];
+
+    for (int i = 1; i < shiftInfos.verticalLinesMatch.size(); i++) {
+        int lid = shiftInfos.verticalLinesMatch[i];
+        start = std::min(lid, start);
+        end = std::max(lid, end);
+    }
+
+    end += 1;
+
+    std::vector<int> croppedIdxs(shiftInfos.verticalLinesMatch.size());
+
+    for (int i = 0; i < shiftInfos.verticalLinesMatch.size(); i++) {
+        croppedIdxs[i] = shiftInfos.verticalLinesMatch[i]-start;
+    }
+
+    std::vector<int> channels = bilSequence->assumedRgbChannels();
+
+    Multidim::Array<float, 3> data = bilSequence->getFloatBilData(start, end, channels);
+
+    if (data.empty()) {
+        return RType::error(qPrintable(BilSequenceActionManager::tr("Impossible to load bil raster data!")));
+    }
+
+    Multidim::Array<float, 3> normalized = StereoVision::ImageProcessing::normalizeImageChannels(data);
+
+    constexpr bool shiftsAreAccumulated = true;
+    Multidim::Array<float, 3> horizontalRectified = PushBroomRelativeOffsets::computeHorizontallyRectifiedImage<shiftsAreAccumulated>(normalized, shiftInfos.horizontalLinesOffsets);
+    constexpr int maskShrinkRadius = 5;
+    Multidim::Array<bool, 2> horizontalRectifiedMask = PushBroomRelativeOffsets::computeHorizontallyRectifiedImageMask<shiftsAreAccumulated>(normalized,
+                                                                                                                       shiftInfos.horizontalLinesOffsets,
+                                                                                                                       maskShrinkRadius);
+
+    Multidim::Array<float, 3> finalImage = PushBroomRelativeOffsets::computeVerticallyReorderedImage(horizontalRectified, croppedIdxs);
+    Multidim::Array<bool, 2> finalMask = PushBroomRelativeOffsets::computeVerticallyReorderedImage(horizontalRectifiedMask, croppedIdxs);
+
+    PushBroomRelativeOffsets::AccumulatedShiftsInfos<float> horizontalShiftInfos;
+    horizontalShiftInfos.accumulatedShifts = shiftInfos.horizontalLinesOffsets;
+    horizontalShiftInfos.maxDelta = shiftInfos.horizontalLinesOffsets[0];
+    horizontalShiftInfos.minDelta = shiftInfos.horizontalLinesOffsets[0];
+
+    for (int i = 1; i < shiftInfos.horizontalLinesOffsets.size(); i++) {
+        horizontalShiftInfos.maxDelta = std::max<int>(horizontalShiftInfos.maxDelta,
+                                                      shiftInfos.horizontalLinesOffsets[i]);
+        horizontalShiftInfos.minDelta = std::min<int>(horizontalShiftInfos.minDelta,
+                                                      shiftInfos.horizontalLinesOffsets[i]);
+    }
+
+    return BilRectificationDataOutput{.rectifiedImage = finalImage,
+                                      .mask = finalMask,
+                                      .shifts = horizontalShiftInfos,
+                                      .order = shiftInfos.verticalLinesMatch};
 }
 
 bool estimateBilShiftHorizontalAndVertical(BilSequenceAcquisitionData *bilSequence) {
@@ -2394,10 +2472,14 @@ bool estimateBilShiftHorizontalAndVertical(BilSequenceAcquisitionData *bilSequen
         saveFile += ".tiff";
     }
 
+    QFileInfo saveFileInfos(saveFile);
+
     QFileInfo infos(saveFile);
     QString shiftSaveFile = infos.dir().filePath(infos.baseName() + "_shifts.csv");
 
     QString reorderSaveFile = infos.dir().filePath(infos.baseName() + "_reorder.csv");
+
+    QString maskSaveFile = infos.dir().filePath(infos.baseName() + "_mask.tiff");
 
     int nLines = bilSequence->nLinesInSequence();
 
@@ -2423,7 +2505,7 @@ bool estimateBilShiftHorizontalAndVertical(BilSequenceAcquisitionData *bilSequen
 
 
     StereoVision::IO::writeImage<float>(saveFile.toStdString(), rectified.rectifiedImage);
-
+    StereoVision::IO::writeImage<uint8_t>(maskSaveFile.toStdString(), rectified.mask);
 
     if (rInfos.directions & PushBroomRelativeOffsets::Vertical) {
         QFile outOrder(reorderSaveFile);
@@ -2455,6 +2537,61 @@ bool estimateBilShiftHorizontalAndVertical(BilSequenceAcquisitionData *bilSequen
 
         outShiftsStream.flush();
     }
+
+    return true;
+}
+
+bool exportBilShiftFromCache(BilSequenceAcquisitionData *bilSequence) {
+
+    if (bilSequence == nullptr) {
+        return false;
+    }
+
+    QWidget* mw = StereoVisionApp::MainWindow::getActiveMainWindow();
+
+    QString cachePath = QFileDialog::getOpenFileName(mw,
+                                                     BilSequenceAcquisitionData::tr("Load rectification cache file"));
+
+
+
+
+    auto rectifiedOpt = loadRectifiedBillSequence(bilSequence, cachePath);
+
+    if (!rectifiedOpt.isValid()) {
+
+        QMessageBox::warning(mw, BilSequenceActionManager::tr("Could not rectify bil sequence data"), rectifiedOpt.errorMessage());
+        return false;
+    }
+
+    QString dirPath = QStandardPaths::writableLocation(QStandardPaths::StandardLocation::PicturesLocation);
+    QString filter = BilSequenceAcquisitionData::tr("Tiff Image (*.tiff)");
+
+    QString saveFile = QFileDialog::getSaveFileName(mw, BilSequenceAcquisitionData::tr("Save rectified sequence to"), dirPath, filter);
+
+    if (saveFile.isEmpty()) {
+        return true;
+    }
+
+    if (!saveFile.endsWith(".tif", Qt::CaseInsensitive) and
+        !saveFile.endsWith(".tiff", Qt::CaseInsensitive)) {
+        saveFile += ".tiff";
+    }
+
+    QFileInfo saveFileInfos(saveFile);
+
+    QFileInfo infos(saveFile);
+    QString shiftSaveFile = infos.dir().filePath(infos.baseName() + "_shifts.csv");
+
+    QString reorderSaveFile = infos.dir().filePath(infos.baseName() + "_reorder.csv");
+
+    QString maskSaveFile = infos.dir().filePath(infos.baseName() + "_mask.tiff");
+
+
+    BilRectificationDataOutput const& rectified = rectifiedOpt.value();
+
+
+    StereoVision::IO::writeImage<float>(saveFile.toStdString(), rectified.rectifiedImage);
+    StereoVision::IO::writeImage<uint8_t>(maskSaveFile.toStdString(), rectified.mask);
 
     return true;
 }
@@ -2860,15 +2997,22 @@ bool cornerMatchPreRectifiedBill(BilSequenceAcquisitionData *bilSequence,
 
         constexpr bool shiftsAreAccumulated = true;
         Multidim::Array<float, 3> horizontalRectified = PushBroomRelativeOffsets::computeHorizontallyRectifiedImage<shiftsAreAccumulated>(normalized, shiftInfos.horizontalLinesOffsets);
+        constexpr int maskShrinkRadius = 5;
+        Multidim::Array<bool, 2> horizontalRectifiedMask = PushBroomRelativeOffsets::computeHorizontallyRectifiedImageMask<shiftsAreAccumulated>(normalized,
+                                                                                                                           shiftInfos.horizontalLinesOffsets,
+                                                                                                                           maskShrinkRadius);
 
         Multidim::Array<float, 3> rectifiedImage = PushBroomRelativeOffsets::computeVerticallyReorderedImage(horizontalRectified, croppedIdxs);
+
+        Multidim::Array<bool, 2> rectifiedMask = PushBroomRelativeOffsets::computeVerticallyReorderedImage(horizontalRectifiedMask, croppedIdxs);
 
 
         QString name = QString("%1_l%2-l%3").arg(bilSequence->objectName()).arg(start).arg(end);
 
-        cmte->addImageData(name, rectifiedImage, new PreRectifiedBillMatchBuilder(bilSequence, start, end,
-                                                                                  std::move(shiftInfos.verticalLinesMatch),
-                                                                                  std::move(shiftInfos.horizontalLinesOffsets)), 0, 1);
+        cmte->addMaskedImageData(name, rectifiedImage, rectifiedMask,
+                                 new PreRectifiedBillMatchBuilder(bilSequence, start, end,
+                                                                std::move(shiftInfos.verticalLinesMatch),
+                                                                std::move(shiftInfos.horizontalLinesOffsets)), 0, 1);
 
 
         return true;
@@ -2957,7 +3101,8 @@ bool cornerMatchPreRectifiedBill(BilSequenceAcquisitionData *bilSequence,
         PushBroomRelativeOffsets::computeAccumulatedFromRelativeShifts(shifts);
 
     Multidim::Array<float, 3> horizontalRectified = PushBroomRelativeOffsets::computeHorizontallyRectifiedImage(normalized, shifts);
-    Multidim::Array<bool, 2> horizontalRectifiedMask = PushBroomRelativeOffsets::computeHorizontallyRectifiedImageMask(normalized, shifts);
+    constexpr int maskShrinkRadius = 5;
+    Multidim::Array<bool, 2> horizontalRectifiedMask = PushBroomRelativeOffsets::computeHorizontallyRectifiedImageMask(normalized, shifts, maskShrinkRadius);
 
     std::vector<int> order = PushBroomRelativeOffsets::estimatePushBroomVerticalReorderBayesian<verbose>(normalized,
                                                                                                          accumulated.accumulatedShifts,
@@ -2965,6 +3110,7 @@ bool cornerMatchPreRectifiedBill(BilSequenceAcquisitionData *bilSequence,
                                                                                                          verticalSearchRadius);
 
     Multidim::Array<float, 3> finalImage = PushBroomRelativeOffsets::computeVerticallyReorderedImage(horizontalRectified, order);
+    Multidim::Array<bool, 2> finalMask = PushBroomRelativeOffsets::computeVerticallyReorderedImage(horizontalRectifiedMask, order);
 
     for (int i = 0; i < finalImage.shape()[0]; i++) {
         for (int j = 0; j < finalImage.shape()[1]; j++) {
@@ -2974,7 +3120,7 @@ bool cornerMatchPreRectifiedBill(BilSequenceAcquisitionData *bilSequence,
         }
     }
 
-    cmte->addImageData(name, finalImage, new PreRectifiedBillMatchBuilder(bilSequence, start, end,
+    cmte->addMaskedImageData(name, finalImage, finalMask, new PreRectifiedBillMatchBuilder(bilSequence, start, end,
                                                                           std::move(order), std::move(accumulated.accumulatedShifts)), 0, 1);
     return true;
 }
